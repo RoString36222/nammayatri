@@ -183,6 +183,9 @@ module SharedLogic.Finance.Wallet
 where
 
 import Control.Applicative ((<|>))
+import qualified Data.Aeson as Ae
+import qualified Data.Map.Strict as Map
+import Data.String.Conversions (cs)
 import qualified Data.Text as T
 import qualified Data.Time as Time
 import qualified Domain.Types.Booking as SRB
