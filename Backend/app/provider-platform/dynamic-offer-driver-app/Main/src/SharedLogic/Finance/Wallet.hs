@@ -168,8 +168,6 @@ module SharedLogic.Finance.Wallet
     getWalletAvailableBalanceByOwner,
     makeWalletRunningBalanceLockKey,
     removePrepaidOfferHold,
-    getPrepaidOfferHoldTotal,
-    getPrepaidOfferHoldAmount,
     addOfferHoldsForSearchTry,
     getTotalWalletHoldBalance,
     removeOfferHolds,
@@ -208,7 +206,6 @@ import Lib.ConfigPilot.Interface.Types (getOneConfig)
 import Lib.Finance hiding (runFinance)
 import qualified Lib.Finance.Core.Types as Finance
 import qualified Lib.Finance.Domain.Types.LedgerEntry
-import Lib.Finance.OfferHold (addOfferHoldAtKey, getOfferHoldAmountAtKey, getOfferHoldTotalAtKey, removeOfferHoldAtKey)
 import Lib.Finance.Storage.Beam.BeamFlow (BeamFlow)
 import Lib.Finance.TempBalanceHold (addOfferHoldAtKey, getOfferHoldTotalAtKey, removeOfferHoldAtKey)
 import SharedLogic.Finance.PostActions (runFinance, runPostActionsForAccount)
