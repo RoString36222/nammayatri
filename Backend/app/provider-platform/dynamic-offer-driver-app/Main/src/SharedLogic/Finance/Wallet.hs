@@ -168,6 +168,8 @@ module SharedLogic.Finance.Wallet
     getWalletAvailableBalanceByOwner,
     makeWalletRunningBalanceLockKey,
     removePrepaidOfferHold,
+    getPrepaidOfferHoldTotal,
+    getPrepaidOfferHoldAmount,
     addOfferHoldsForSearchTry,
     getTotalWalletHoldBalance,
     removeOfferHolds,
@@ -183,9 +185,6 @@ module SharedLogic.Finance.Wallet
 where
 
 import Control.Applicative ((<|>))
-import qualified Data.Aeson as Ae
-import qualified Data.Map.Strict as Map
-import Data.String.Conversions (cs)
 import qualified Data.Text as T
 import qualified Data.Time as Time
 import qualified Domain.Types.Booking as SRB
@@ -209,6 +208,7 @@ import Lib.ConfigPilot.Interface.Types (getOneConfig)
 import Lib.Finance hiding (runFinance)
 import qualified Lib.Finance.Core.Types as Finance
 import qualified Lib.Finance.Domain.Types.LedgerEntry
+import Lib.Finance.OfferHold (addOfferHoldAtKey, getOfferHoldAmountAtKey, getOfferHoldTotalAtKey, removeOfferHoldAtKey)
 import Lib.Finance.Storage.Beam.BeamFlow (BeamFlow)
 import Lib.Finance.TempBalanceHold (addOfferHoldAtKey, getOfferHoldTotalAtKey, removeOfferHoldAtKey)
 import SharedLogic.Finance.PostActions (runFinance, runPostActionsForAccount)

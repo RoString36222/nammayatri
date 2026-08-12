@@ -147,8 +147,7 @@ initializeRide merchant driver booking mbOtpCode enableFrequentLocationUpdates m
       let mbSearchTryId = (.getId) . (.searchTryId) <$> mbDriverQuote
       Redis.withWaitOnLockRedisWithExpiry (makeSubscriptionRunningBalanceLockKey ownerId) 10 10 $ do
         mbAvailableBalance <- getPrepaidAvailableBalanceByOwner counterpartyType ownerId mbVehicleCategory
-        prepaidOfferHolds <- getPrepaidOfferHoldTotal ownerId
-        ownPrepaidOfferHold <- maybe (pure 0) (getPrepaidOfferHoldAmount ownerId) mbSearchTryId
+        otherPrepaidOfferHolds <- getPrepaidOfferHoldTotalExcluding ownerId mbSearchTryId
         existingBookingHold <- maybe 0 (.amount) <$> findPendingPrepaidHoldByReference account.id prepaidRideDebitReferenceType booking.id.getId
         let gstAmount = fromMaybe 0 booking.fareParams.govtCharges
             tollAmount = fromMaybe 0 booking.fareParams.tollCharges
