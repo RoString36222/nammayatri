@@ -26,6 +26,7 @@ import Kernel.Types.Common
 import Kernel.Types.Error
 import Kernel.Types.Id
 import Kernel.Utils.Common
+import qualified Storage.CachedQueries.BapMetadata as CQBapMetadata
 import qualified Storage.CachedQueries.BecknConfig as QBC
 
 buildOnSupportMessageV2 ::
@@ -50,6 +51,11 @@ buildOnSupportMessageV2 merchant booking mbMessageId mbDescriptor = do
   ttl <- becknConfig.onSupportTTLSec & fromMaybeM (InternalError "Invalid ttl") <&> Utils.computeTtlISO8601
   bapUri <- parseBaseUrl booking.bapUri
   context <- CU.buildContextV2 Context.ON_SUPPORT Context.MOBILITY (fromMaybe msgId mbMessageId) (Just booking.transactionId) booking.bapId bapUri (Just bppId) (Just bppUri) city country (Just ttl)
+  -- Support contact details are the BAP's own, sourced from its BapMetadata
+  -- row (keyed by subscriber id, i.e. booking.bapId) the same way STATIC_TERMS
+  -- is -- see Beckn.OnDemand.Utils.MSIL.Terms. Absent if the BAP hasn't
+  -- declared one yet.
+  mbBapMetadata <- CQBapMetadata.findBySubscriberIdAndDomain (Id booking.bapId) Context.MOBILITY
   pure $
     Spec.OnSupportReq
       { onSupportReqContext = context,
@@ -63,9 +69,9 @@ buildOnSupportMessageV2 merchant booking mbMessageId mbDescriptor = do
                       supportRefType = Just "ORDER",
                       supportRefId = Just booking.id.getId,
                       supportCallbackPhone = Nothing,
-                      supportPhone = Nothing, -- Need discuss what should we pass here
-                      supportEmail = Nothing, -- same
-                      supportUrl = Nothing
+                      supportPhone = mbBapMetadata >>= (.supportPhone),
+                      supportEmail = mbBapMetadata >>= (.supportEmail),
+                      supportUrl = showBaseUrl <$> (mbBapMetadata >>= (.supportUrl))
                     }
               }
       }

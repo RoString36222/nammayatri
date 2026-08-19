@@ -72,14 +72,9 @@ select transporterId (SignatureAuthResult _ subscriber) reqV2 = withFlowHandlerB
         -- Non-pilot merchants never run this parser and never pay for the Quote
         -- lookup below -- both only happen inside this branch.
         let dSelectReq = MSILSelect.msilParser reqV2.selectReqMessage dSelectReq'
-            -- The wire item.id may resolve to a Quote instead of an Estimate for
-            -- the new static/scheduled /select capability (doc 25 s3). Pilot
-            -- merchants aren't restricted to Quote-based select only: an
-            -- item.id that resolves to an Estimate still falls through to the
-            -- same estimate flow non-pilot merchants use.
-            itemIdText = case dSelectReq.estimateIds of
-              (eid : _) -> eid.getId
-              [] -> ""
+        itemIdText <- case dSelectReq.estimateIds of
+          (eid : _) -> pure eid.getId
+          [] -> throwError $ InvalidRequest "User need to select at least one item"
         mbQuote <- QQuote.findById (Id itemIdText)
         case mbQuote of
           Just quote ->

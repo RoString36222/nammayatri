@@ -41,6 +41,9 @@ updateByPrimaryKey (Domain.Types.BapMetadata.BapMetadata {..}) = do
       Se.Set Beam.logoUrl (Kernel.Prelude.fmap showBaseUrl logoUrl),
       Se.Set Beam.name name,
       Se.Set Beam.staticTermsUrl (Kernel.Prelude.fmap showBaseUrl staticTermsUrl),
+      Se.Set Beam.supportEmail supportEmail,
+      Se.Set Beam.supportPhone supportPhone,
+      Se.Set Beam.supportUrl (Kernel.Prelude.fmap showBaseUrl supportUrl),
       Se.Set Beam.updatedAt _now
     ]
     [Se.And [Se.Is Beam.id $ Se.Eq (Kernel.Types.Id.getId id)]]
@@ -49,7 +52,8 @@ instance FromTType' Beam.BapMetadata Domain.Types.BapMetadata.BapMetadata where
   fromTType' (Beam.BapMetadataT {..}) = do
     logoUrl' <- Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl) logoUrl
     staticTermsUrl' <- Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl) staticTermsUrl
-    pure $ Just Domain.Types.BapMetadata.BapMetadata {domain = domain, id = Kernel.Types.Id.Id id, logoUrl = logoUrl', name = name, staticTermsUrl = staticTermsUrl', createdAt = createdAt, updatedAt = updatedAt}
+    supportUrl' <- Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl) supportUrl
+    pure $ Just Domain.Types.BapMetadata.BapMetadata {domain = domain, id = Kernel.Types.Id.Id id, logoUrl = logoUrl', name = name, staticTermsUrl = staticTermsUrl', supportEmail = supportEmail, supportPhone = supportPhone, supportUrl = supportUrl', createdAt = createdAt, updatedAt = updatedAt}
 
 instance ToTType' Beam.BapMetadata Domain.Types.BapMetadata.BapMetadata where
   toTType' (Domain.Types.BapMetadata.BapMetadata {..}) = do
@@ -59,6 +63,9 @@ instance ToTType' Beam.BapMetadata Domain.Types.BapMetadata.BapMetadata where
         Beam.logoUrl = Kernel.Prelude.fmap showBaseUrl logoUrl,
         Beam.name = name,
         Beam.staticTermsUrl = Kernel.Prelude.fmap showBaseUrl staticTermsUrl,
+        Beam.supportEmail = supportEmail,
+        Beam.supportPhone = supportPhone,
+        Beam.supportUrl = Kernel.Prelude.fmap showBaseUrl supportUrl,
         Beam.createdAt = createdAt,
         Beam.updatedAt = updatedAt
       }

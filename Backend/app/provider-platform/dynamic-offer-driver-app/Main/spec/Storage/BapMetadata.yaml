@@ -18,6 +18,9 @@ BapMetadata:
     logoUrl : Maybe BaseUrl
     domain: Maybe Text # TODO: Use Domain type here
     staticTermsUrl : Maybe BaseUrl
+    supportEmail : Maybe Text
+    supportPhone : Maybe Text
+    supportUrl : Maybe BaseUrl
 
   constraints:
     id: PrimaryKey
@@ -35,14 +38,17 @@ BapMetadata:
   beamType:
     logoUrl: Maybe Text
     staticTermsUrl: Maybe Text
+    supportUrl: Maybe Text
 
   toTType:
     logoUrl: (Kernel.Prelude.fmap showBaseUrl)|I
     staticTermsUrl: (Kernel.Prelude.fmap showBaseUrl)|I
+    supportUrl: (Kernel.Prelude.fmap showBaseUrl)|I
 
   fromTType:
     logoUrl: (Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl))|MI
     staticTermsUrl: (Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl))|MI
+    supportUrl: (Kernel.Prelude.maybe (return Kernel.Prelude.Nothing) (Kernel.Prelude.fmap Kernel.Prelude.Just . parseBaseUrl))|MI
 
   sqlType:
     id: character varying(255)

@@ -52,10 +52,16 @@ import qualified Beckn.ACL.OnStatus as ACL
 import qualified Beckn.ACL.OnSupport as ACL
 import qualified Beckn.ACL.OnUpdate as ACL
 import qualified Beckn.OnDemand.Transformer.MSIL.OnStatus as MSILOnStatus
-import qualified Beckn.OnDemand.Utils.MSIL.Category as MSILCategory
-import qualified Beckn.OnDemand.Utils.MSIL.FulfillmentState as MSILFulfillmentState
 import qualified Beckn.OnDemand.Transformer.OnUpdate as TFOU
 import qualified Beckn.OnDemand.Utils.Common as Utils
+import qualified Beckn.OnDemand.Utils.MSIL.Breakup as MSILBreakup
+import qualified Beckn.OnDemand.Utils.MSIL.Category as MSILCategory
+import qualified Beckn.OnDemand.Utils.MSIL.FulfillmentId as MSILFulfillmentId
+import qualified Beckn.OnDemand.Utils.MSIL.FulfillmentState as MSILFulfillmentState
+import qualified Beckn.OnDemand.Utils.MSIL.FulfillmentType as MSILFulfillmentType
+import qualified Beckn.OnDemand.Utils.MSIL.ItemCompliance as MSILItemCompliance
+import qualified Beckn.OnDemand.Utils.MSIL.StopAuthorization as MSILStopAuthorization
+import qualified Beckn.OnDemand.Utils.MSIL.Terms as MSILTerms
 import qualified Beckn.Types.Core.Taxi.API.OnCancel as API
 import qualified Beckn.Types.Core.Taxi.API.OnConfirm as API
 import qualified Beckn.Types.Core.Taxi.API.OnSelect as API
@@ -567,6 +573,34 @@ rideAssignedCommon booking ride driver veh = do
           return (birthMonth == curMonth && birthDay == curDay)
         Nothing -> return False
 
+-- | MSIL pilot: shared set of Layer 2 overrides for the ride-assignment
+-- order, used identically by both consumers of Common.tfAssignedReqToOrder's
+-- output (the phased on_confirm push, buildOnConfirmMessage below, and the
+-- on_update ride-assigned push, sendRideAssignedUpdateToBAP) -- both build
+-- through the same Layer 1 path (rideAssignedCommon -> tfAssignedReqToOrder),
+-- so both need the identical fix: SCHEDULED_RIDE_ASSIGNED fulfillment-state,
+-- ON_DEMAND_* category_ids, non-ONDC breakup titles, the DELIVERY/SELF_PICKUP
+-- fulfillment.type restriction, and the SETTLEMENT_TERMS order-tag group
+-- (from tfAssignedReqToOrder's mkOrderSettlementTags, invalid at
+-- order.tags[*].descriptor.code per ONDC v2.1.0's TRV10 schema) all need the
+-- same fix here as elsewhere. Also pins order.fulfillments[*].id (and the
+-- item's fulfillment_ids) back to the quote id on_confirm first announced --
+-- Layer 1's mkFulfillmentV2 (Beckn.OnDemand.Utils.Common) uses ride.id here
+-- instead, which drifts from on_confirm's booking.quoteId and gets NACKed by
+-- ONDC Workbench's "fulfillment.id must match selection" check. See
+-- Beckn.OnDemand.Utils.MSIL.FulfillmentId. Also flips the START stop's OTP
+-- authorization.status to "CLAIMED" once the ride has started -- see
+-- Beckn.OnDemand.Utils.MSIL.StopAuthorization.
+applyMsilRideAssignedOrderOverrides :: Bool -> Text -> Bool -> Spec.Order -> Spec.Order
+applyMsilRideAssignedOrderOverrides isScheduled quoteId isRideStarted =
+  MSILTerms.dropNonConformingOrderTags
+    . MSILFulfillmentType.patchOrderFulfillmentTypes
+    . MSILCategory.overrideOrderCategoryIds isScheduled
+    . MSILFulfillmentState.overrideOrderFulfillmentState
+    . MSILBreakup.overrideOrderBreakupTitles
+    . MSILFulfillmentId.overrideOrderFulfillmentId quoteId
+    . MSILStopAuthorization.overrideOrderStopAuthorizationStatus isRideStarted
+
 buildOnConfirmMessage ::
   ( MonadFlow m,
     EsqDBFlow m r,
@@ -592,19 +626,12 @@ buildOnConfirmMessage booking ride driver veh = do
   becknConfig <- QBC.findByMerchantIdDomainAndVehicle booking.providerId "MOBILITY" (Utils.mapServiceTierToCategory booking.vehicleServiceTier) >>= fromMaybeM (InternalError "Beckn Config not found")
   farePolicy <- SFP.getFarePolicyByEstOrQuoteIdWithoutFallback booking.quoteId
   onConfirmMessage' <- fromJust <$> TFOU.mkOnUpdateMessageV2 booking rideAssignedBuildReq farePolicy becknConfig
-  -- MSIL pilot: SCHEDULED_RIDE_ASSIGNED isn't an ONDC-valid fulfillment-state
-  -- code, and item.category_ids must agree with on_search's SCHEDULED_TRIP/
-  -- SCHEDULED_RENTAL for a scheduled booking -- see
-  -- Beckn.OnDemand.Utils.MSIL.FulfillmentState and .Category.
+  -- MSIL pilot: see applyMsilRideAssignedOrderOverrides above.
   transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
   let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
       onConfirmMessage =
         if isMsilPilotMerchant
-          then
-            onConfirmMessage'
-              { Spec.confirmReqMessageOrder =
-                  MSILCategory.overrideOrderCategoryIds booking.isScheduled (MSILFulfillmentState.overrideOrderFulfillmentState (Spec.confirmReqMessageOrder onConfirmMessage'))
-              }
+          then onConfirmMessage' {Spec.confirmReqMessageOrder = applyMsilRideAssignedOrderOverrides booking.isScheduled booking.quoteId False (Spec.confirmReqMessageOrder onConfirmMessage')}
           else onConfirmMessage'
   let generatedMsg = A.encode onConfirmMessage
   logDebug $ "ride assigned on_confirm request bppv2: " <> T.pack (show generatedMsg)
@@ -678,16 +705,13 @@ sendRideAssignedUpdateToBAP booking ride driver veh isScheduledRideAssignment = 
   retryConfig <- asks (.shortDurationRetryCfg)
   rideAssignedBuildReq <- rideAssignedCommon booking ride driver veh
   rideAssignedMsgV2' <- ACL.buildOnUpdateMessageV2 merchant booking Nothing rideAssignedBuildReq
-  -- MSIL pilot: SCHEDULED_RIDE_ASSIGNED isn't an ONDC-valid fulfillment-state
-  -- code, and item.category_ids must agree with on_search's SCHEDULED_TRIP/
-  -- SCHEDULED_RENTAL for a scheduled booking -- see
-  -- Beckn.OnDemand.Utils.MSIL.FulfillmentState and .Category. Gated on
+  -- MSIL pilot: see applyMsilRideAssignedOrderOverrides above. Gated on
   -- booking.isScheduled, not the isScheduledRideAssignment parameter above --
   -- that one only distinguishes which caller/notification path this is, not
   -- whether the underlying booking itself is a scheduled one.
   transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
   let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
-      fixMsg msg = msg {Spec.confirmReqMessageOrder = MSILCategory.overrideOrderCategoryIds booking.isScheduled (MSILFulfillmentState.overrideOrderFulfillmentState (Spec.confirmReqMessageOrder msg))}
+      fixMsg msg = msg {Spec.confirmReqMessageOrder = applyMsilRideAssignedOrderOverrides booking.isScheduled booking.quoteId False (Spec.confirmReqMessageOrder msg)}
       rideAssignedMsgV2 =
         if isMsilPilotMerchant
           then rideAssignedMsgV2' {Spec.onUpdateReqMessage = fixMsg <$> Spec.onUpdateReqMessage rideAssignedMsgV2'}
@@ -744,7 +768,17 @@ sendRideStartedUpdateToBAP booking ride tripStartLocation = do
       estimateId = booking.estimateId <&> (.getId)
       rideStartedBuildReq = ACL.RideStartedReq ACL.DRideStartedReq {..}
   retryConfig <- asks (.longDurationRetryCfg)
-  rideStartedMsgV2 <- ACL.buildOnStatusReqV2 merchant booking rideStartedBuildReq Nothing
+  rideStartedMsgV2' <- ACL.buildOnStatusReqV2 merchant booking rideStartedBuildReq Nothing
+  -- MSIL pilot: see applyMsilRideAssignedOrderOverrides above -- Beckn.ACL.OnStatus's
+  -- tfOrder (RideStartedReq -> Common.tfStartReqToOrder) shares the identical
+  -- ONDC-non-compliance gaps as tfAssignedReqToOrder.
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
+  let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
+      fixMsg msg = msg {Spec.confirmReqMessageOrder = applyMsilRideAssignedOrderOverrides booking.isScheduled booking.quoteId True (Spec.confirmReqMessageOrder msg)}
+      rideStartedMsgV2 =
+        if isMsilPilotMerchant
+          then rideStartedMsgV2' {Spec.onStatusReqMessage = fixMsg <$> Spec.onStatusReqMessage rideStartedMsgV2'}
+          else rideStartedMsgV2'
   void $ callOnStatusV2 rideStartedMsgV2 retryConfig merchant.id
   fork "FleetEngine: trip enroute to dropoff on ride started" $ FleetEngine.notifyRideStarted booking ride
 
@@ -839,6 +873,10 @@ sendRideCompletedUpdateToBAP ::
   Bool ->
   m ()
 sendRideCompletedUpdateToBAP booking ride fareParams paymentMethodInfo paymentUrl tripEndLocation allowSnapshotVehicleFallback = do
+  -- MSIL pilot: see applyMsilRideAssignedOrderOverrides above -- Beckn.ACL.Common.Order.tfCompleteReqToOrder
+  -- shares the identical ONDC-non-compliance gaps as tfAssignedReqToOrder.
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
+  let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
   isValueAddNP <- CValueAddNP.isValueAddNP booking.bapId
   merchant <-
     CQM.findById booking.providerId
@@ -861,7 +899,12 @@ sendRideCompletedUpdateToBAP booking ride fareParams paymentMethodInfo paymentUr
       estimateId = booking.estimateId <&> (.getId)
       rideCompletedBuildReq = ACL.RideCompletedBuildReq ACL.DRideCompletedReq {..}
   retryConfig <- asks (.longDurationRetryCfg)
-  rideCompletedMsgV2 <- ACL.buildOnUpdateMessageV2 merchant booking Nothing rideCompletedBuildReq
+  rideCompletedMsgV2' <- ACL.buildOnUpdateMessageV2 merchant booking Nothing rideCompletedBuildReq
+  let fixMsg msg = msg {Spec.confirmReqMessageOrder = applyMsilRideAssignedOrderOverrides booking.isScheduled booking.quoteId True (Spec.confirmReqMessageOrder msg)}
+      rideCompletedMsgV2 =
+        if isMsilPilotMerchant
+          then rideCompletedMsgV2' {Spec.onUpdateReqMessage = fixMsg <$> Spec.onUpdateReqMessage rideCompletedMsgV2'}
+          else rideCompletedMsgV2'
   void $ callOnUpdateV2 rideCompletedMsgV2 retryConfig merchant.id
   fork "FleetEngine: complete trip on ride completed" $ FleetEngine.notifyRideCompleted booking ride
 
@@ -921,7 +964,25 @@ sendDriverOffer transporter searchReq srfd searchTry driverQuote = do
   bppConfig <- QBC.findByMerchantIdDomainAndVehicle transporter.id "MOBILITY" (Utils.mapServiceTierToCategory driverQuote.vehicleServiceTier) >>= fromMaybeM (InternalError $ "Beckn Config not found for merchantId:-" <> show transporter.id.getId <> ",domain:-MOBILITY,vehicleVariant:-" <> show (Utils.mapServiceTierToCategory driverQuote.vehicleServiceTier))
   farePolicy <- SFP.getFarePolicyByEstOrQuoteIdWithoutFallback driverQuote.id.getId
   vehicleServiceTierItem <- CQVST.findByServiceTierTypeAndCityIdInRideFlow driverQuote.vehicleServiceTier searchTry.merchantOperatingCityId (searchReq.area >>= SL.pickupSpecialZoneIdFromArea) >>= fromMaybeM (VehicleServiceTierNotFound $ show driverQuote.vehicleServiceTier)
-  callOnSelectV2 transporter searchReq srfd searchTry =<< (buildOnSelectReq transporter vehicleServiceTierItem searchReq driverQuote isValueAddNP <&> ACL.mkOnSelectMessageV2 isValueAddNP bppConfig transporter farePolicy)
+  onSelectMsg' <- buildOnSelectReq transporter vehicleServiceTierItem searchReq driverQuote isValueAddNP <&> ACL.mkOnSelectMessageV2 isValueAddNP bppConfig transporter farePolicy
+  -- MSIL pilot: the dynamic-offer/bidding flow's on_select (unlike the
+  -- Quote-based flow's, which already goes through MSILOnSelect) has no MSIL
+  -- override applied -- Beckn.OnDemand.Utils.MSIL.ItemCompliance and
+  -- .Breakup.overrideOrderBreakupTitles fix item.descriptor.code, item.tags,
+  -- and quote.breakup titles to match ONDC v2.1.0's TRV10 schema.
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = searchTry.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist searchTry.merchantOperatingCityId.getId)
+  let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
+      -- Beckn.ACL.OnSelect.mkFulfillmentV2 sets fulfillment.id to
+      -- driverQuote.id (the internal DriverQuote row id) instead of
+      -- driverQuote.estimateId -- the id the original /select actually
+      -- echoed (order.fulfillments[0].id, == item.id, from the on_search
+      -- catalog). ONDC Workbench requires it stay the same value throughout
+      -- the flow and NACKs otherwise ("Fulfillment ID ... does not match
+      -- selection"), same class of bug as the on_update one -- reusing
+      -- MSILFulfillmentId here too.
+      fixMsg msg = msg {Spec.onSelectReqMessageOrder = (MSILItemCompliance.overrideOrderItemCompliance . MSILBreakup.overrideOrderBreakupTitles) <$> Spec.onSelectReqMessageOrder msg}
+      onSelectMsg = if isMsilPilotMerchant then fixMsg onSelectMsg' else onSelectMsg'
+  callOnSelectV2 transporter searchReq srfd searchTry onSelectMsg
   where
     buildOnSelectReq ::
       (MonadTime m, HasPrettyLogger m r) =>
@@ -1039,17 +1100,7 @@ sendPhoneCallRequestUpdateToBAP booking ride = do
     let phoneCallRequestReq = ACL.PhoneCallRequestBuildReq ACL.DPhoneCallRequestReq {..}
     retryConfig <- asks (.shortDurationRetryCfg)
     phoneCallRequestMsgV2 <- ACL.buildOnUpdateMessageV2 bookingDetails.merchant booking Nothing phoneCallRequestReq
-    -- Pilot: cities with enableScheduledCategorySignal get this push re-routed
-    -- through on_support instead of on_update; everyone else keeps the on_update
-    -- push, unchanged.
-    transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
-    let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
-    if isMsilPilotMerchant
-      then do
-        let descriptor = Spec.Descriptor {descriptorCode = Just "PHONE_CALL_REQUEST", descriptorLongDesc = Nothing, descriptorName = Nothing, descriptorShortDesc = Nothing}
-        onSupportMsgV2 <- ACL.buildOnSupportMessageV2 bookingDetails.merchant booking Nothing (Just descriptor)
-        void $ callOnSupportV2 onSupportMsgV2 retryConfig bookingDetails.merchant.id
-      else void $ callOnUpdateV2 phoneCallRequestMsgV2 retryConfig bookingDetails.merchant.id
+    void $ callOnUpdateV2 phoneCallRequestMsgV2 retryConfig bookingDetails.merchant.id
 
 sendPhoneCallCompletedUpdateToBAP ::
   ( CacheFlow m r,
@@ -1071,14 +1122,7 @@ sendPhoneCallCompletedUpdateToBAP booking ride = do
     let phoneCallCompletedReq = ACL.PhoneCallCompletedBuildReq ACL.DPhoneCallCompletedReq {..}
     retryConfig <- asks (.shortDurationRetryCfg)
     phoneCallCompletedMsgV2 <- ACL.buildOnUpdateMessageV2 bookingDetails.merchant booking Nothing phoneCallCompletedReq
-    transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
-    let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
-    if isMsilPilotMerchant
-      then do
-        let descriptor = Spec.Descriptor {descriptorCode = Just "PHONE_CALL_COMPLETED", descriptorLongDesc = Nothing, descriptorName = Nothing, descriptorShortDesc = Nothing}
-        onSupportMsgV2 <- ACL.buildOnSupportMessageV2 bookingDetails.merchant booking Nothing (Just descriptor)
-        void $ callOnSupportV2 onSupportMsgV2 retryConfig bookingDetails.merchant.id
-      else void $ callOnUpdateV2 phoneCallCompletedMsgV2 retryConfig bookingDetails.merchant.id
+    void $ callOnUpdateV2 phoneCallCompletedMsgV2 retryConfig bookingDetails.merchant.id
 
 buildBookingDetails ::
   ( CacheFlow m r,
@@ -1278,40 +1322,48 @@ sendSafetyAlertToBAP ::
 sendSafetyAlertToBAP booking ride reason driver vehicle = do
   logDebug $ "sendSafetyAlertToBAP: reason: " <> T.pack (show reason)
   isValueAddNP <- CValueAddNP.isValueAddNP booking.bapId
-  when isValueAddNP $ do
-    merchant <-
-      CQM.findById booking.providerId
-        >>= fromMaybeM (MerchantNotFound booking.providerId.getId)
-    driverStats <- QDriverStats.findById driver.id >>= fromMaybeM DriverInfoNotFound
-    bppConfig <- QBC.findByMerchantIdDomainAndVehicle merchant.id "MOBILITY" (Utils.mapServiceTierToCategory booking.vehicleServiceTier) >>= fromMaybeM (InternalError "Beckn Config not found")
-    mbPaymentMethod <- forM booking.paymentMethodId $ \paymentMethodId -> do
-      CQMPM.findByIdAndMerchantOpCityId paymentMethodId booking.merchantOperatingCityId
-        >>= fromMaybeM (MerchantPaymentMethodNotFound paymentMethodId.getId)
-    let paymentMethodInfo = DMPM.mkPaymentMethodInfo <$> mbPaymentMethod
-    let paymentUrl = Nothing
-    riderDetails <- maybe (return Nothing) (runInReplica . QRD.findById) booking.riderId
-    riderPhone <- fmap (fmap (.mobileNumber)) (traverse decrypt riderDetails)
-    let bookingDetails = ACL.BookingDetails {..}
-        safetyAlertBuildReq = ACL.SafetyAlertBuildReq ACL.DSafetyAlertReq {reason = T.pack (show reason), ..}
+  -- Pilot: cities with enableScheduledCategorySignal get this push re-routed
+  -- through on_support instead of on_update; everyone else keeps the on_update
+  -- push, unchanged.
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
+  let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
+  if isValueAddNP
+    then do
+      merchant <-
+        CQM.findById booking.providerId
+          >>= fromMaybeM (MerchantNotFound booking.providerId.getId)
+      driverStats <- QDriverStats.findById driver.id >>= fromMaybeM DriverInfoNotFound
+      bppConfig <- QBC.findByMerchantIdDomainAndVehicle merchant.id "MOBILITY" (Utils.mapServiceTierToCategory booking.vehicleServiceTier) >>= fromMaybeM (InternalError "Beckn Config not found")
+      mbPaymentMethod <- forM booking.paymentMethodId $ \paymentMethodId -> do
+        CQMPM.findByIdAndMerchantOpCityId paymentMethodId booking.merchantOperatingCityId
+          >>= fromMaybeM (MerchantPaymentMethodNotFound paymentMethodId.getId)
+      let paymentMethodInfo = DMPM.mkPaymentMethodInfo <$> mbPaymentMethod
+      let paymentUrl = Nothing
+      riderDetails <- maybe (return Nothing) (runInReplica . QRD.findById) booking.riderId
+      riderPhone <- fmap (fmap (.mobileNumber)) (traverse decrypt riderDetails)
+      let bookingDetails = ACL.BookingDetails {..}
+          safetyAlertBuildReq = ACL.SafetyAlertBuildReq ACL.DSafetyAlertReq {reason = T.pack (show reason), ..}
 
-    retryConfig <- asks (.shortDurationRetryCfg)
-    safetyAlertMsgV2 <- ACL.buildOnUpdateMessageV2 merchant booking Nothing safetyAlertBuildReq
-    -- Pilot: cities with enableScheduledCategorySignal get this push re-routed
-    -- through on_support instead of on_update; everyone else keeps the on_update
-    -- push, unchanged.
-    transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = booking.merchantOperatingCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigDoesNotExist booking.merchantOperatingCityId.getId)
-    let isMsilPilotMerchant = fromMaybe False transporterConfig.enableScheduledCategorySignal
-    if isMsilPilotMerchant
-      then do
-        onSupportMsgV2 <- ACL.buildOnSupportMessageV2 merchant booking Nothing (Just $ safetyReasonDescriptor reason)
-        void $ callOnSupportV2 onSupportMsgV2 retryConfig merchant.id
-      else void $ callOnUpdateV2 safetyAlertMsgV2 retryConfig merchant.id
+      retryConfig <- asks (.shortDurationRetryCfg)
+      safetyAlertMsgV2 <- ACL.buildOnUpdateMessageV2 merchant booking Nothing safetyAlertBuildReq
+      void $ callOnUpdateV2 safetyAlertMsgV2 retryConfig merchant.id
+    else when isMsilPilotMerchant $ do
+      merchant <-
+        CQM.findById booking.providerId
+          >>= fromMaybeM (MerchantNotFound booking.providerId.getId)
+      retryConfig <- asks (.shortDurationRetryCfg)
+      onSupportMsgV2 <- ACL.buildOnSupportMessageV2 merchant booking Nothing (Just $ safetyReasonDescriptor reason)
+      void $ callOnSupportV2 onSupportMsgV2 retryConfig merchant.id
 
 safetyReasonDescriptor :: Enums.SafetyReasonCode -> Spec.Descriptor
 safetyReasonDescriptor reason =
   Spec.Descriptor
-    { descriptorCode = Just "SOS",
-      descriptorName = Just "sos emergency",
+    { descriptorCode = Just $ case reason of
+        Enums.DEVIATION -> "ROUTE_DEV"
+        Enums.RIDE_STOPPAGE -> "LONG_HALT",
+      descriptorName = Just $ case reason of
+        Enums.DEVIATION -> "Route deviation"
+        Enums.RIDE_STOPPAGE -> "Long halt",
       descriptorShortDesc = Just $ case reason of
         Enums.DEVIATION -> "Driver has deviated from the planned route."
         Enums.RIDE_STOPPAGE -> "Ride has stopped unexpectedly.",

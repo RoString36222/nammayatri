@@ -529,6 +529,9 @@ handler ValidatedDSearchReq {..} sReq = do
             name = "THIRD PARTY BAP",
             logoUrl = Nothing, -- TODO: Parse this from on_search req
             staticTermsUrl = Nothing, -- populated later, if at all, by Beckn.OnDemand.Utils.MSIL.Terms (MSIL pilot only)
+            supportEmail = Nothing,
+            supportPhone = Nothing,
+            supportUrl = Nothing,
             createdAt = now,
             updatedAt = now
           }

@@ -581,11 +581,20 @@ mkAgentCreds now isMsilPilotMerchant driver mbDriverStats =
         Spec.Cred {Spec.credType = Just "TOTAL_NUMBER_OF_TRIPS", Spec.credId = Just (show driverStats.totalRides)}
     ]
 
--- | ISO-8601 period, years only (e.g. "P5Y"), matching the ONDC doc's example format
+-- | ISO-8601 period broken into years, months, and days (e.g. "P5Y3M10D"),
+-- matching the ONDC doc's example format. Uses a 365-day year and 30-day
+-- month approximation; omits any component that's zero, falling back to
+-- "P0D" when the whole span is under a day.
 activeSinceDuration :: UTCTime -> UTCTime -> Text
 activeSinceDuration now createdAt =
-  let years = max 0 (floor (diffUTCTime now createdAt / (365.25 * 86400)) :: Int)
-   in "P" <> show years <> "Y"
+  let totalDays = max 0 (floor (diffUTCTime now createdAt / 86400) :: Int)
+      (years, remAfterYears) = totalDays `divMod` 365
+      (months, days) = remAfterYears `divMod` 30
+      durationParts =
+        [(years, "Y" :: Text), (months, "M"), (days, "D")]
+          & filter ((> 0) . fst)
+          & map (\(n, unit) -> show n <> unit)
+   in "P" <> if null durationParts then "0D" else mconcat durationParts
 
 -- common for on_update & on_status
 mkFulfillmentV2 ::
