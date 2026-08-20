@@ -227,3 +227,9 @@ ALTER TABLE atlas_driver_offer_bpp.fleet_owner_information ADD COLUMN initiated_
 ------- SQL updates -------
 
 ALTER TABLE atlas_driver_offer_bpp.fleet_owner_information ADD COLUMN is_new boolean;
+
+
+
+------- SQL updates -------
+
+ALTER TABLE atlas_driver_offer_bpp.fleet_owner_information ADD COLUMN enable_cash_ride boolean ;

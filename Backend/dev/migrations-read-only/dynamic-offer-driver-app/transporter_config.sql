@@ -1135,3 +1135,4 @@ ALTER TABLE atlas_driver_offer_bpp.transporter_config DROP COLUMN min_booking_wi
 ALTER TABLE atlas_driver_offer_bpp.transporter_config DROP COLUMN max_booking_window;
 ALTER TABLE atlas_driver_offer_bpp.transporter_config DROP COLUMN scheduled_ride_avg_speed_kmph;
 ALTER TABLE atlas_driver_offer_bpp.transporter_config DROP COLUMN max_scheduled_holds_per_driver;
+ALTER TABLE atlas_driver_offer_bpp.transporter_config ADD COLUMN limits_config json ;

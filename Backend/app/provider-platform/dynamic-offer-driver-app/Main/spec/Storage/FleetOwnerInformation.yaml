@@ -69,6 +69,7 @@ FleetOwnerInformation:
     isNew: Maybe Bool
     disabledReasonFlag: Maybe DisabledReasonFlag
     initiatedBy: Maybe InitiatedBy
+    enableCashRide: Maybe Bool
 
   excludedFields: [merchantOperatingCityId]
   default:
@@ -146,6 +147,10 @@ FleetOwnerInformation:
     updateIsNew:
       kvFunction: updateOneWithKV
       params: [isNew]
+      where: fleetOwnerPersonId
+    updateEnableCashRide:
+      kvFunction: updateOneWithKV
+      params: [enableCashRide]
       where: fleetOwnerPersonId
     updateFleetOwnerVerifiedStatus:
       kvFunction: updateOneWithKV

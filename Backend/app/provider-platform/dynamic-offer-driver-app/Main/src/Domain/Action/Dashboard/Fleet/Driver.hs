@@ -22,6 +22,7 @@ module Domain.Action.Dashboard.Fleet.Driver
     getDriverFleetGetAllVehicle,
     getDriverFleetGetAllDriver,
     postDriverFleetUnlink,
+    postDriverFleetCashRideUpdate,
     postDriverFleetRemoveVehicle,
     postDriverFleetRemoveDriver,
     getDriverFleetTotalEarning,
@@ -202,6 +203,7 @@ import SharedLogic.DriverOnboarding
 import qualified SharedLogic.DriverOnboarding.OnboardingFlags.Flow as OF
 import qualified SharedLogic.DriverOnboarding.OnboardingFlags.Guard as SGuard
 import qualified SharedLogic.DriverOnboarding.Status as SStatus
+import qualified SharedLogic.DriverPool.LTSDataSync as LTSSync
 import qualified SharedLogic.External.LocationTrackingService.Flow as LF
 import qualified SharedLogic.External.LocationTrackingService.Types as LT
 import qualified SharedLogic.Finance.Wallet as FWallet
@@ -859,6 +861,87 @@ postDriverFleetUnlink merchantShortId opCity requestorId reqDriverId vehicleNo m
         Notification.notifyDriverOnEvents merchantOpCityId personId driver.deviceToken notification merchantPN.fcmNotificationType
   pure Success
 
+postDriverFleetCashRideUpdate ::
+  ShortId DM.Merchant ->
+  Context.City ->
+  Text ->
+  Common.UpdateCashRideReq ->
+  Flow APISuccess
+postDriverFleetCashRideUpdate merchantShortId opCity requestorId req = do
+  merchant <- findMerchantByShortId merchantShortId
+  merchantOpCityId <- CQMOC.getMerchantOpCityId Nothing merchant (Just opCity)
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = merchantOpCityId.getId}) Nothing >>= fromMaybeM (TransporterConfigNotFound merchantOpCityId.getId)
+  let maxCashRideTargetIds = fromMaybe 100 (transporterConfig.limitsConfig >>= (.maxCashRideTargetIds))
+      cashRideSyncBatchSize = fromMaybe 100 (transporterConfig.limitsConfig >>= (.cashRideSyncBatchSize))
+  when (length (fromMaybe [] req.targetIds) > maxCashRideTargetIds) $ throwError $ MaxDriversLimitExceeded maxCashRideTargetIds
+  mbRequestor <- QPerson.findById (Id requestorId)
+  targetIds <- case (fromMaybe [] req.targetIds, mbRequestor) of
+    (ids@(_ : _), _) -> pure ids
+    ([], Just requestor) | DCommon.checkFleetOwnerRole requestor.role -> pure [requestor.id.getId]
+    ([], _) -> throwError $ InvalidRequest "targetIds must be provided"
+  forM_ targetIds $ applyToTarget merchant merchantOpCityId mbRequestor req.enableCashRide cashRideSyncBatchSize
+  pure Success
+  where
+    applyToTarget merchant merchantOpCityId mbRequestor enableCashRide cashRideSyncBatchSize targetIdText = do
+      let targetPersonId = Id @DP.Person targetIdText
+      targetPerson <- QPerson.findById targetPersonId >>= fromMaybeM (PersonDoesNotExist targetIdText)
+      unless (merchant.id == targetPerson.merchantId && merchantOpCityId == targetPerson.merchantOperatingCityId) $
+        throwError (PersonDoesNotExist targetIdText)
+      if DCommon.checkFleetOwnerRole targetPerson.role
+        then do
+          -- Whole-fleet cascade: writes only fleet_owner_information's own
+          -- row; each driver's individual preference (driver_information)
+          -- is left untouched, only their cached effective (driver-flag AND
+          -- fleet-flag) eligibility is recomputed.
+          whenJust mbRequestor $ \requestor -> do
+            unless (requestor.id.getId == targetIdText) $ throwError (InvalidRequesterRole $ show requestor.role)
+            DCommon.checkFleetOwnerVerification targetIdText merchant.fleetOwnerEnabledCheck
+          FOI.updateEnableCashRide (Just enableCashRide) targetPersonId
+          activeDrivers <- QFDAExtra.findAllActiveByFleetOwnerId targetIdText
+          syncCashRideEligibilityForFleet cashRideSyncBatchSize enableCashRide (map (.driverId) activeDrivers)
+        else do
+          whenJust mbRequestor $ \requestor -> do
+            DCommon.checkFleetOwnerVerification requestor.id.getId merchant.fleetOwnerEnabledCheck
+            isFleetDriver <- FDV.findByDriverIdAndFleetOwnerId targetPersonId requestor.id.getId True
+            when (isNothing isFleetDriver) $ throwError DriverNotPartOfFleet
+          QDriverInfo.updateEnableCashRide (Just enableCashRide) targetPersonId
+          syncCashRideEligibility targetPersonId
+
+    -- Recompute a driver's effective cash-ride eligibility (their own
+    -- driver_information flag AND their active fleet owner's
+    -- fleet_owner_information flag, if any) and push it to the cached
+    -- DriverPoolData used at dispatch time.
+    syncCashRideEligibility driverId = do
+      mbDriverInfo <- QDriverInfo.findById driverId
+      let driverFlag = maybe True (fromMaybe True . (.enableCashRide)) mbDriverInfo
+      mbFleetAssoc <- FDV.findByDriverId driverId True
+      fleetOwnerFlag <- case mbFleetAssoc of
+        Nothing -> pure Nothing
+        Just fleetAssoc -> do
+          mbFleetOwnerInfo <- FOI.findByPrimaryKey (Id @DP.Person fleetAssoc.fleetOwnerId)
+          pure $ mbFleetOwnerInfo >>= (.enableCashRide)
+      let effective = driverFlag && fromMaybe True fleetOwnerFlag
+      LTSSync.syncDriverPoolDataToLTS (cast driverId) $
+        LTSSync.emptyUpdate {LTSSync.enableCashRide = LTSSync.Set effective}
+
+    -- Batched variant for the whole-fleet cascade: avoids one
+    -- driver_information + fleet_driver_association + fleet_owner_information
+    -- round trip per driver (a loop over 'syncCashRideEligibility' would be
+    -- N+1 for a large fleet). The new fleet flag is already known (we just
+    -- wrote it), so only driver_information needs fetching. Fleets can be
+    -- large, so both the fetch and the Redis pushes are chunked instead of
+    -- doing one unbounded pass over every active driver: each chunk gets its
+    -- own bounded `IN (...)` query and its own batch of Redis writes, so
+    -- memory and per-query size stay bounded regardless of fleet size.
+    syncCashRideEligibilityForFleet batchSize fleetEnableCashRide driverIds =
+      forM_ (chunksOf batchSize driverIds) $ \batch -> do
+        driverInfos <- QDriverInfo.findAllByDriverIds (map getId batch)
+        let driverFlagMap = Map.fromList $ map (\di -> (di.driverId, fromMaybe True di.enableCashRide)) driverInfos
+        forM_ batch $ \driverId -> do
+          let effective = Map.findWithDefault True driverId driverFlagMap && fleetEnableCashRide
+          LTSSync.syncDriverPoolDataToLTS (cast driverId) $
+            LTSSync.emptyUpdate {LTSSync.enableCashRide = LTSSync.Set effective}
+
 unlinkVehicleFromDriver :: DM.Merchant -> Id DP.Person -> Text -> Context.City -> DP.Role -> Flow ()
 unlinkVehicleFromDriver merchant personId vehicleNo opCity role = do
   driver <-
@@ -983,7 +1066,8 @@ postDriverFleetAddVehicles merchantShortId opCity req = do
   rcReq <-
     Csv.readCsv @VehicleDetailsCSVRow @(Common.RegisterRCReq, DbHash, [DRoute.Route], Maybe Text, Maybe Text, Maybe Text) req.file $
       parseVehicleInfo merchantOpCity
-  when (length rcReq > 100) $ throwError $ MaxVehiclesLimitExceeded 100 -- TODO: Configure the limit
+  let maxVehiclesCsvRows = fromMaybe 100 (transporterConfig.limitsConfig >>= (.maxVehiclesCsvRows))
+  when (length rcReq > maxVehiclesCsvRows) $ throwError $ MaxVehiclesLimitExceeded maxVehiclesCsvRows
   let processVehicle func =
         foldlM
           ( \unprocessedEntities (registerRcReq, _, _, mbCountryCode, mbFleetNo, mbDriverNo) -> do
@@ -3466,9 +3550,11 @@ postDriverFleetAddDriverBusRouteMapping merchantShortId opCity req = do
     Nothing -> throwError FleetOwnerIdRequired
     Just id -> pure id
   fleetConfig <- QFC.findByPrimaryKey (Id fleetOwnerId) >>= fromMaybeM (FleetConfigNotFound fleetOwnerId)
+  transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = merchantOpCity.id.getId}) Nothing >>= fromMaybeM (TransporterConfigNotFound merchantOpCity.id.getId)
   driverBusRouteDetails <- Csv.readCsv @CreateDriverBusRouteMappingCSVRow @DriverBusRouteDetails req.file parseMappingInfo
 
-  when (length driverBusRouteDetails > 100) $ throwError $ MaxDriversLimitExceeded 100
+  let maxDriverBusRouteMappingRows = fromMaybe 100 (transporterConfig.limitsConfig >>= (.maxDriverBusRouteMappingRows))
+  when (length driverBusRouteDetails > maxDriverBusRouteMappingRows) $ throwError $ MaxDriversLimitExceeded maxDriverBusRouteMappingRows
   let groupedDetails = groupBy (\a b -> a.driverPhoneNo == b.driverPhoneNo) $ sortOn (.driverPhoneNo) driverBusRouteDetails
 
   driverTripPlanner <-
@@ -3611,7 +3697,8 @@ postDriverFleetAddDrivers merchantShortId opCity mbRequestorId req = do
   merchantOpCity <- CQMOC.findByMerchantIdAndCity merchant.id opCity >>= fromMaybeM (MerchantOperatingCityNotFound $ "merchantShortId: " <> merchantShortId.getShortId <> " ,city: " <> show opCity)
   transporterConfig <- getOneConfig (TransporterConfigDimensions {merchantOperatingCityId = merchantOpCity.id.getId}) Nothing >>= fromMaybeM (TransporterConfigNotFound merchantOpCity.id.getId)
   driverDetails <- Csv.readCsv @CreateDriversCSVRow @DriverDetails req.file parseDriverInfo
-  when (length driverDetails > 100) $ throwError $ MaxDriversLimitExceeded 100 -- TODO: Configure the limit
+  let maxAddDriversCsvRows = fromMaybe 100 (transporterConfig.limitsConfig >>= (.maxAddDriversCsvRows))
+  when (length driverDetails > maxAddDriversCsvRows) $ throwError $ MaxDriversLimitExceeded maxAddDriversCsvRows
   when (not (null driverDetails) && all (\d -> T.null d.driverPhoneNumber) driverDetails) $
     throwError (InvalidRequest "No valid mobile numbers found in the uploaded file. Please check the file format.")
   let process func =
