@@ -403,8 +403,11 @@ getPersonDetails (personId, _) toss tenant' context includeProfileImage mbBundle
         Just blockedUntilTime -> do
           now <- getCurrentTime
           when (now > blockedUntilTime) $ do
-            void $ QPerson.updatingEnabledAndBlockedState personId Nothing False
-            logInfo $ "Unblocked customer in profile API, customerId: " <> personId.getId <> " blockedUntil was: " <> show blockedUntilTime
+            mbLatestPerson <- QPerson.findById personId
+            let stillSameExpiredBlock = maybe False (\p -> p.blocked && p.blockedUntil == Just blockedUntilTime) mbLatestPerson
+            when stillSameExpiredBlock $ do
+              QPerson.unblockIfStillExpired personId blockedUntilTime
+              logInfo $ "Unblocked customer in profile API, customerId: " <> personId.getId <> " blockedUntil was: " <> show blockedUntilTime
         Nothing -> pure ()
   fork "Check customer cancellation rate blocking" $ CCR.nudgeOrBlockCustomer riderConfig person
   logInfo "[Profile.getPersonDetails] calling makeProfileRes (includes getGtfsVersion)"
