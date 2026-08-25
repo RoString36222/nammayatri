@@ -1697,6 +1697,7 @@ data FarePolicyCSVRow = FarePolicyCSVRow
     pickupBufferInSecsForNightShiftCal :: Text,
     disableRecompute :: Text,
     fareRecomputeCapEnabled :: Text,
+    fareRecomputeCapConfig :: Text,
     stateEntryPermitCharges :: Text,
     conditionalCharges :: Text,
     driverCancellationNotAllowed :: Text,
@@ -1809,6 +1810,8 @@ instance ToNamedRecord FarePolicyCSVRow where
           "enabled" .= enabled,
           "pickup_buffer_in_secs_for_night_shift_cal" .= pickupBufferInSecsForNightShiftCal,
           "disable_recompute" .= disableRecompute,
+          "fare_recompute_cap_enabled" .= fareRecomputeCapEnabled,
+          "fare_recompute_cap_config" .= fareRecomputeCapConfig,
           "state_entry_permit_charges" .= stateEntryPermitCharges,
           "additional_charges" .= conditionalCharges,
           "driver_cancellation_not_allowed" .= driverCancellationNotAllowed,
@@ -1918,6 +1921,7 @@ farePolicyCSVHeader =
       "pickup_buffer_in_secs_for_night_shift_cal",
       "disable_recompute",
       "fare_recompute_cap_enabled",
+      "fare_recompute_cap_config",
       "state_entry_permit_charges",
       "additional_charges",
       "driver_cancellation_not_allowed",
@@ -2029,6 +2033,7 @@ instance FromNamedRecord FarePolicyCSVRow where
           <*> r .: "pickup_buffer_in_secs_for_night_shift_cal"
           <*> r .: "disable_recompute"
           <*> (r .: "fare_recompute_cap_enabled" <|> pure "")
+          <*> (r .: "fare_recompute_cap_config" <|> pure "")
           <*> r .: "state_entry_permit_charges"
           <*> r .: "additional_charges"
           -- optional column: old fare-policy CSV templates don't have it
@@ -2479,6 +2484,7 @@ getMerchantConfigFarePolicyExport merchantShortId opCity = do
           vatChargeJson = maybe "" (TEnc.decodeUtf8 . LBS.toStrict . A.encode) farePolicy.vatChargeConfig
           commissionChargeJson = maybe "" (TEnc.decodeUtf8 . LBS.toStrict . A.encode) farePolicy.commissionChargeConfig
           tollTaxChargeJson = maybe "" (TEnc.decodeUtf8 . LBS.toStrict . A.encode) farePolicy.tollTaxChargeConfig
+          fareRecomputeCapConfigJson = maybe "" (TEnc.decodeUtf8 . LBS.toStrict . A.encode) farePolicy.fareRecomputeCapConfig
           returnFeeVal = maybe "" showT farePolicy.returnFee
           boothChargesVal = maybe "" showT farePolicy.boothCharges
           -- Determine the number of rows to produce.
@@ -2700,6 +2706,7 @@ getMerchantConfigFarePolicyExport merchantShortId opCity = do
                     pickupBufferInSecsForNightShiftCal = maybe "" showT farePolicy.pickupBufferInSecsForNightShiftCal,
                     disableRecompute = maybe "" showT fp.disableRecompute,
                     fareRecomputeCapEnabled = maybe "" (T.toLower . showT) farePolicy.fareRecomputeCapEnabled,
+                    fareRecomputeCapConfig = fareRecomputeCapConfigJson,
                     stateEntryPermitCharges = stateEntryPermit,
                     conditionalCharges = conditionalChargesJson,
                     driverCancellationNotAllowed = maybe "" showT farePolicy.driverCancellationNotAllowed,
@@ -3348,7 +3355,16 @@ postMerchantConfigFarePolicyUpsert merchantShortId opCity req = do
         Just v -> pure $ Just $ mapToBool $ T.toLower v
         Nothing -> (>>= (.fareRecomputeCapEnabled)) <$> CQFP.findById Nothing (Id idText)
 
-      return ((Just . mapToBool) row.disableRecompute, city, vehicleServiceTier, tripCategory, area, timeBound, searchSource, enabled, FarePolicy.FarePolicy {id = Id idText, description = Just description, platformFee = platformFeeChargeFarePolicyLevel, sgst = platformFeeSgstFarePolicyLevel, cgst = platformFeeCgstFarePolicyLevel, platformFeeChargesBy = fromMaybe FarePolicy.Subscription platformFeeChargesBy, additionalCongestionCharge = 0, merchantId = Just merchantId, merchantOperatingCityId = Just merchantOpCity, conditionalCharges = conditionalCharges, perLuggageCharge = perLuggageCharge, returnFee = returnFee, boothCharges = boothCharges, vatChargeConfig = vatChargeConfig, commissionChargeConfig = commissionChargeConfig, cancellationCommissionChargeConfig = Nothing, tollTaxChargeConfig = tollTaxChargeConfig, fareRecomputeCapEnabled = mbFareRecomputeCapEnabled, ..})
+      let fareRecomputeCapConfigText = cleanMaybeCSVField idx row.fareRecomputeCapConfig "Fare Recompute Cap Config"
+      fareRecomputeCapConfig <- case fareRecomputeCapConfigText of
+        Nothing -> return Nothing
+        Just text -> case A.eitherDecode (LBS.fromStrict $ TEnc.encodeUtf8 text) of
+          Left err -> throwError $ InvalidRequest ("Fare Recompute Cap Config parsing failed :: " <> T.pack err)
+          Right config -> case FarePolicy.validateFareRecomputeCapConfig config of
+            Left validationErr -> throwError $ InvalidRequest ("Fare Recompute Cap Config invalid (row " <> show idx <> ") :: " <> validationErr)
+            Right () -> return (Just config)
+
+      return ((Just . mapToBool) row.disableRecompute, city, vehicleServiceTier, tripCategory, area, timeBound, searchSource, enabled, FarePolicy.FarePolicy {id = Id idText, description = Just description, platformFee = platformFeeChargeFarePolicyLevel, sgst = platformFeeSgstFarePolicyLevel, cgst = platformFeeCgstFarePolicyLevel, platformFeeChargesBy = fromMaybe FarePolicy.Subscription platformFeeChargesBy, additionalCongestionCharge = 0, merchantId = Just merchantId, merchantOperatingCityId = Just merchantOpCity, conditionalCharges = conditionalCharges, perLuggageCharge = perLuggageCharge, returnFee = returnFee, boothCharges = boothCharges, vatChargeConfig = vatChargeConfig, commissionChargeConfig = commissionChargeConfig, cancellationCommissionChargeConfig = Nothing, tollTaxChargeConfig = tollTaxChargeConfig, fareRecomputeCapEnabled = mbFareRecomputeCapEnabled, fareRecomputeCapConfig = fareRecomputeCapConfig, ..})
 
     validateFarePolicyType farePolicyType = \case
       InterCity _ _ -> unless (farePolicyType `elem` [FarePolicy.InterCity, FarePolicy.Progressive]) $ throwError $ InvalidRequest "Fare Policy Type not supported for intercity"

@@ -121,6 +121,7 @@ import qualified SharedLogic.MetricsLabels as SML
 import SharedLogic.Ride (makeSubscriptionRunningBalanceLockKey, multipleRouteKey, searchRequestKey, updateOnRideStatusWithAdvancedRideCheck)
 import qualified SharedLogic.RideEvents.Publisher as RideEventsPublisher
 import Storage.Beam.Toll ()
+import qualified Storage.Cac.FarePolicy as CQFP
 import qualified Storage.CachedQueries.Merchant as CQM
 import qualified Storage.CachedQueries.Merchant.MerchantOperatingCity as CQMOC
 import qualified Storage.CachedQueries.Merchant.MerchantPaymentMethod as CQMPM
@@ -209,6 +210,28 @@ endRideTransaction driverId booking ride mbFareParams mbRiderDetailsId newFarePa
   when (isJust safetyPlusCharges) $ QDriverStats.incSafetyPlusRiderCountAndEarnings (cast ride.driverId) (fromMaybe 0.0 $ safetyPlusCharges <&> (.charge))
   Hedis.del $ multipleRouteKey booking.transactionId
   Hedis.del $ searchRequestKey booking.transactionId
+  -- Fetched before the cache clear below: 'processEndRideFinance' is forked and runs
+  -- later, so a fetch inside it would always see an already-cleared cache and get Nothing.
+  --
+  -- The by-quote-id cache is a best-effort, TTL'd Redis entry (30 min in the estimate
+  -- case) with no DB fallback of its own — a miss here (TTL expiry, a long-running
+  -- ride, a Redis hiccup) would otherwise silently disable the settlement-side fare
+  -- cap in 'settlementTotalFareWithCap', non-deterministically. Fall back to a genuine
+  -- DB read (through 'findFarePolicyFromDB's own cache-then-DB path) keyed by
+  -- 'ride.finalFarePolicyId' — the exact fare policy locked in for this ride by
+  -- 'recalculateFareForDistance' — so the cap config is only ever absent when this
+  -- ride's fare policy itself has none configured, not because of cache timing.
+  -- 'vatChargeConfig'/'tollTaxChargeConfig' ride along with the cap config, pulled
+  -- from whichever single source (cache or DB) actually answered -- 'applyPerComponentCaps'
+  -- needs them to rescale GST/toll-VAT against their own real base, not a global one.
+  (mbCapConfig, mbVatChargeConfig, mbTollTaxChargeConfig) <- do
+    let capInputs fp = (fp.fareRecomputeCapConfig, fp.vatChargeConfig, fp.tollTaxChargeConfig)
+    mbCached <- getFarePolicyByEstOrQuoteIdWithoutFallback booking.quoteId
+    case mbCached >>= (.fareRecomputeCapConfig) of
+      Just _ -> pure $ maybe (Nothing, Nothing, Nothing) capInputs mbCached
+      Nothing -> case ride.finalFarePolicyId of
+        Just farePolicyId -> maybe (Nothing, Nothing, Nothing) capInputs <$> CQFP.findById Nothing farePolicyId
+        Nothing -> pure (Nothing, Nothing, Nothing)
   clearCachedFarePolicyByEstOrQuoteId booking.quoteId
   clearTollStartGateBatchCache ride.driverId.getId
   mbRiderDetails <- join <$> QRD.findById `mapM` mbRiderDetailsId
@@ -247,7 +270,7 @@ endRideTransaction driverId booking ride mbFareParams mbRiderDetailsId newFarePa
       _ -> logWarning $ "Unable to update customer cancellation dues as RiderDetailsId is NULL with rideId " <> ride.id.getId
   merchant <- CQM.findById booking.providerId >>= fromMaybeM (MerchantNotFound booking.providerId.getId)
 
-  fork "processEndRideFinance" $ processEndRideFinance merchant ride booking newFareParams driverId driverInfo thresholdConfig
+  fork "processEndRideFinance" $ processEndRideFinance merchant ride booking newFareParams driverId driverInfo thresholdConfig mbCapConfig mbVatChargeConfig mbTollTaxChargeConfig
 
   -- Driver operating-city migration on relocation is handled by kafka-consumers'
   -- RIDE_EVENTS_CONSUMER (Processor.RideEvents.Handlers.handleDriverCityMigration), off the
@@ -294,17 +317,13 @@ processEndRideFinance ::
   Id DP.Driver ->
   DI.DriverInformation ->
   TransporterConfig ->
+  Maybe DFP.FareRecomputeCapConfig ->
+  Maybe DFP.FareChargeConfig ->
+  Maybe DFP.FareChargeConfig ->
   m ()
-processEndRideFinance merchant ride booking newFareParams driverId driverInfo thresholdConfig = do
-  let (walletFinanceEnabled, totalFare, mbFareCap) = settlementTotalFareWithCap merchant thresholdConfig booking ride.fare
-  let isPrepaidSubscriptionAndWalletEnabled = fromMaybe False merchant.prepaidSubscriptionAndWalletEnabled
-      walletFinanceEnabled = isPrepaidSubscriptionAndWalletEnabled || thresholdConfig.driverWalletConfig.enableDriverWallet
-  let capEnabled = walletFinanceEnabled && fromMaybe False booking.fareRecomputeCapEnabled
-      rawTotalFare = fromMaybe 0 ride.fare
-      cappedTotalFare = applyFareRecomputeBuffer thresholdConfig.driverWalletConfig booking.estimatedFare
-      mbFareCap = if capEnabled && cappedTotalFare < rawTotalFare then Just cappedTotalFare else Nothing
-      totalFare = fromMaybe rawTotalFare mbFareCap
-      gstAmount = fromMaybe 0 newFareParams.govtCharges
+processEndRideFinance merchant ride booking newFareParams driverId driverInfo thresholdConfig mbCapConfig mbVatChargeConfig mbTollTaxChargeConfig = do
+  let (walletFinanceEnabled, totalFare, mbFareCap) = settlementTotalFareWithCap merchant thresholdConfig booking mbCapConfig mbVatChargeConfig mbTollTaxChargeConfig newFareParams ride.fare
+  let gstAmount = fromMaybe 0 newFareParams.govtCharges
       tollAmount = fromMaybe 0 newFareParams.tollCharges
       -- totalFare (ride.fare) already excludes parking when EDC-collected (see fareSum's gate),
       -- so subtracting it again here would double-count; zero it out in that case.

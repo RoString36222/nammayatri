@@ -67,8 +67,7 @@ import qualified SharedLogic.External.LocationTrackingService.Types as LT
 import qualified SharedLogic.FareCalculator as FC
 import qualified SharedLogic.FarePolicy as SFP
 import SharedLogic.Finance.Prepaid
-import SharedLogic.Finance.Wallet (applyFareRecomputeBuffer, getPrepaidOfferHoldTotalExcluding, makeWalletRunningBalanceLockKey, removePrepaidOfferHold, reserveWalletForCashRide, voidWalletHoldByReference)
-import SharedLogic.Finance.Wallet (applyFareRecomputeBuffer, cashWalletCheckEnabled, createWalletHold, estimateBufferedStatutoryDeductions, getPendingWalletHoldAmountByReference, getPrepaidOfferHoldAmount, getPrepaidOfferHoldTotal, getWalletAvailableBalanceByOwner, getWalletOfferHoldAmount, getWalletOfferHoldTotal, makeWalletRunningBalanceLockKey, removePrepaidOfferHold, removeWalletOfferHold, resolveIsOnlineFromBooking, voidWalletHoldByReference)
+import SharedLogic.Finance.Wallet (getPrepaidOfferHoldTotalExcluding, makeWalletRunningBalanceLockKey, removePrepaidOfferHold, reserveWalletForCashRide, voidWalletHoldByReference)
 import qualified SharedLogic.FleetEngine as FleetEngine
 import qualified SharedLogic.MetricsLabels as SML
 import qualified SharedLogic.ScheduledNotifications as SN
@@ -143,11 +142,6 @@ initializeRide merchant driver booking mbOtpCode enableFrequentLocationUpdates m
       Redis.withWaitOnLockRedisWithExpiry (makeSubscriptionRunningBalanceLockKey ownerId) 10 10 $ do
         mbAvailableBalance <- getPrepaidAvailableBalanceByOwner counterpartyType ownerId mbVehicleCategory
         otherPrepaidOfferHolds <- getPrepaidOfferHoldTotalExcluding ownerId mbSearchTryId
-      mbDriverQuote <- QDQ.findById (Id booking.quoteId)
-      let mbSearchTryId = (.getId) . (.searchTryId) <$> mbDriverQuote
-      Redis.withWaitOnLockRedisWithExpiry (makeSubscriptionRunningBalanceLockKey ownerId) 10 10 $ do
-        mbAvailableBalance <- getPrepaidAvailableBalanceByOwner counterpartyType ownerId mbVehicleCategory
-        otherPrepaidOfferHolds <- getPrepaidOfferHoldTotalExcluding ownerId mbSearchTryId
         existingBookingHold <- maybe 0 (.amount) <$> findPendingPrepaidHoldByReference account.id prepaidRideDebitReferenceType booking.id.getId
         let gstAmount = fromMaybe 0 booking.fareParams.govtCharges
             tollAmount = fromMaybe 0 booking.fareParams.tollCharges
@@ -157,8 +151,20 @@ initializeRide merchant driver booking mbOtpCode enableFrequentLocationUpdates m
               Just _ -> transporterConfig.subscriptionConfig.fleetPrepaidSubscriptionThreshold
               Nothing -> transporterConfig.subscriptionConfig.prepaidSubscriptionThreshold
             balance = fromMaybe 0 mbAvailableBalance
-        when (balance + existingBookingHold - otherPrepaidOfferHolds < applyFareRecomputeBuffer transporterConfig.driverWalletConfig rideFare + threshold) $ throwError (InvalidRequest "Low balance.")
-        when (balance + existingBookingHold - (prepaidOfferHolds - ownPrepaidOfferHold) < applyFareRecomputeBuffer transporterConfig.driverWalletConfig rideFare + threshold) $ throwError (InvalidRequest "Low balance.")
+            -- Scale the base portion by however much the fare may grow under its
+            -- per-component ceilings; subscription credits are debited against
+            -- base only, so the hold tracks that portion. The denominator must be
+            -- 'fareSum booking.fareParams' -- what 'bufferedFare' was actually
+            -- scaled from (see 'bufferedFareTotal') -- not 'booking.estimatedFare':
+            -- the two only coincide when nothing (rounding, discounts, EDC parking
+            -- exclusion) makes them diverge, and a wrong denominator can drive
+            -- fareScale below 1, under-sizing the hold.
+            fareSumTotal = FC.fareSum booking.fareParams Nothing
+            fareScale = case booking.fareParams.bufferedFare of
+              Just bf | fareSumTotal > 0 -> bf.getHighPrecMoney / fareSumTotal.getHighPrecMoney
+              _ -> 1
+            bufferedRideFare = HighPrecMoney (rideFare.getHighPrecMoney * fareScale)
+        when (balance + existingBookingHold - otherPrepaidOfferHolds < bufferedRideFare + threshold) $ throwError (InvalidRequest "Low balance.")
         _ <-
           createPrepaidHold
             counterpartyType
@@ -173,33 +179,6 @@ initializeRide merchant driver booking mbOtpCode enableFrequentLocationUpdates m
             >>= fromEitherM (\err -> InternalError ("Failed to create prepaid hold: " <> show err))
         whenJust mbSearchTryId $ removePrepaidOfferHold ownerId
   reserveWalletForCashRide transporterConfig driver booking ((.getId) <$> mFleetOwnerId) mbSearchTryId
-  isOnline <- resolveIsOnlineFromBooking booking
-  unless isOnline $
-    when (cashWalletCheckEnabled transporterConfig.driverWalletConfig) $ do
-      let (walletCounterpartyType, walletOwnerId) = case mFleetOwnerId of
-            Just fleetOwnerId -> (counterpartyFleetOwner, fleetOwnerId.getId)
-            Nothing -> (counterpartyDriver, driver.id.getId)
-          holdAmount =
-            estimateBufferedStatutoryDeductions
-              transporterConfig.driverWalletConfig
-              transporterConfig.taxConfig
-              (Just booking.estimatedFare)
-              booking.fareParams.govtCharges
-              booking.fareParams.tollCharges
-              booking.fareParams.parkingCharge
-      when (holdAmount > 0) $ do
-        mbDriverQuote <- QDQ.findById (Id booking.quoteId)
-        let mbSearchTryId = (.getId) . (.searchTryId) <$> mbDriverQuote
-        Redis.withWaitOnLockRedisWithExpiry (makeWalletRunningBalanceLockKey walletOwnerId) 10 10 $ do
-          availableBalance <- fromMaybe 0 <$> getWalletAvailableBalanceByOwner walletCounterpartyType walletOwnerId
-          offerHolds <- getWalletOfferHoldTotal walletOwnerId
-          ownOfferHold <- maybe (pure 0) (getWalletOfferHoldAmount walletOwnerId) mbSearchTryId
-          existingBookingHold <- getPendingWalletHoldAmountByReference walletCounterpartyType walletOwnerId booking.id.getId
-          when (availableBalance + existingBookingHold - (offerHolds - ownOfferHold) < holdAmount) $ throwError (InvalidRequest "Insufficient earnings balance to cover cash ride deductions.")
-          _ <-
-            createWalletHold walletCounterpartyType walletOwnerId holdAmount booking.currency booking.providerId.getId booking.merchantOperatingCityId.getId booking.id.getId (Just driver.id.getId) Nothing
-              >>= fromEitherM (\err -> InternalError ("Failed to create wallet hold: " <> show err))
-          whenJust mbSearchTryId $ removeWalletOfferHold walletOwnerId
   otpCode <-
     case mbOtpCode of
       Just otp -> pure otp
