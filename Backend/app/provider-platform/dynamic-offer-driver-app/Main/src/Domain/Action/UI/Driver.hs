@@ -696,6 +696,8 @@ data BookingAPIEntity = BookingAPIEntity
 
 data UpdateProfileInfoPoints = UpdateProfileInfoPoints
   { isAdvancedBookingEnabled :: Maybe Bool,
+    isForwardAutoAcceptEnabled :: Maybe Bool,
+    forwardAutoAcceptMode :: Maybe DriverInfo.ForwardAutoAcceptMode,
     isInteroperable :: Maybe Bool,
     isCategoryLevelSubscriptionEnabled :: Maybe Bool
   }
@@ -913,6 +915,10 @@ getInformationV2 (personId, merchantId, merchantOpCityId) mbClientId toss tenant
   whenJust req.isAdvancedBookingEnabled $ \isAdvancedBookingEnabled ->
     unless (driverInfo.forwardBatchingEnabled == isAdvancedBookingEnabled) $
       QDriverInformation.updateForwardBatchingEnabled isAdvancedBookingEnabled personId
+  whenJust req.isForwardAutoAcceptEnabled $ \isForwardAutoAcceptEnabled -> do
+    let newMode = req.forwardAutoAcceptMode <|> driverInfo.forwardAutoAcceptMode
+    unless (driverInfo.forwardAutoAcceptEnabled == isForwardAutoAcceptEnabled && driverInfo.forwardAutoAcceptMode == newMode) $
+      QDriverInformation.updateForwardAutoAcceptEnabled isForwardAutoAcceptEnabled newMode personId
   whenJust req.isInteroperable $ \isInteroperable ->
     unless (driverInfo.isInteroperable == isInteroperable) $
       QDriverInformation.updateIsInteroperable isInteroperable personId

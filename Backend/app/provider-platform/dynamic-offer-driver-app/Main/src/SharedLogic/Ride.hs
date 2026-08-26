@@ -84,6 +84,7 @@ import qualified Storage.Queries.FareParameters as QFP
 import qualified Storage.Queries.Person as QPerson
 import qualified Storage.Queries.Ride as QRide
 import qualified Storage.Queries.RideDetails as QRideD
+import qualified Storage.Queries.RideExtra as QRideExtra
 import qualified Storage.Queries.RiderDetails as QRiderD
 import qualified Storage.Queries.SearchRequestForDriver as QSRD
 import Storage.Queries.Vehicle as QVeh
@@ -193,8 +194,13 @@ initializeRide merchant driver booking mbOtpCode enableFrequentLocationUpdates m
     whenJust booking.riderId (QRiderD.updateTotalBookingsCount . getId)
   Redis.withWaitOnLockRedisWithExpiry (isOnRideWithAdvRideConditionKey driver.id.getId) 4 4 $ do
     when (not booking.isScheduled) $ do
-      whenJust (booking.toLocation) $ \toLoc -> do
-        QDI.updateTripCategoryAndTripEndLocationByDriverId (cast driver.id) (Just ride.tripCategory) (Just (Maps.LatLong toLoc.lat toLoc.lon))
+      -- Only the driver's actual current ride owns driverTripEndLocation. A ride confirmed
+      -- while already on-ride (isDriverOnRide == True) is a queued/advance (bundle) ride --
+      -- it must not clobber the still-active ride's tracked drop; updateOnRideStatusWithAdvancedRideCheck
+      -- hands the field over to this ride's drop once the current one actually ends.
+      when (isDriverOnRide /= Just True) $
+        whenJust (booking.toLocation) $ \toLoc -> do
+          QDI.updateTripCategoryAndTripEndLocationByDriverId (cast driver.id) (Just ride.tripCategory) (Just (Maps.LatLong toLoc.lat toLoc.lon))
       QDI.updateOnRide True (cast driver.id)
     Redis.unlockRedis (offerQuoteLockKeyWithCoolDown ride.driverId)
     when (isDriverOnRide == Just True) $ QDI.updateHasAdvancedRide (cast ride.driverId) True
@@ -706,7 +712,26 @@ updateOnRideStatusWithAdvancedRideCheck personId mbRide = do
     then do
       Redis.withWaitOnLockRedisWithExpiry (isOnRideWithAdvRideConditionKey personId.getId) 4 4 $ do
         hasAdvancedRide <- QDI.findById (cast personId) <&> maybe False (.hasAdvanceBooking)
-        unless hasAdvancedRide $ QDI.updateOnRideAndTripEndLocationByDriverId (cast personId) False Nothing
+        if hasAdvancedRide
+          then do
+            -- Hand the tracked trip-end location over to the queued ride now becoming
+            -- current, instead of leaving it pointed at the ride that just ended. If the
+            -- queued ride (or its booking/drop) can't actually be resolved -- hasAdvanceBooking
+            -- out of sync with the real queued state -- don't silently leave onRide/
+            -- driverTripEndLocation stale; fall back to clearing them, same as the no-advance-ride case.
+            mbNextRide <- QRideExtra.getActiveAdvancedRideByDriverId personId
+            mbNextDropLoc <- case mbNextRide of
+              Nothing -> pure Nothing
+              Just nextRide -> do
+                mbNextBooking <- QRB.findById nextRide.bookingId
+                pure $ (nextRide,) <$> (mbNextBooking >>= (.toLocation))
+            case mbNextDropLoc of
+              Just (nextRide, toLoc) ->
+                QDI.updateTripCategoryAndTripEndLocationByDriverId (cast personId) (Just nextRide.tripCategory) (Just (Maps.LatLong toLoc.lat toLoc.lon))
+              Nothing -> do
+                logError $ "updateOnRideStatusWithAdvancedRideCheck: hasAdvanceBooking was set for driver " <> personId.getId <> " but no resolvable queued ride/booking/drop was found; clearing stale on-ride tracking instead"
+                QDI.updateOnRideAndTripEndLocationByDriverId (cast personId) False Nothing
+          else QDI.updateOnRideAndTripEndLocationByDriverId (cast personId) False Nothing
         QDI.updateHasAdvancedRide (cast personId) False
         void $ Redis.del $ editDestinationUpdatedLocGeohashKey personId
     else throwError $ DriverTransactionTryAgain (Just personId.getId)
